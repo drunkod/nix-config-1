@@ -1,0 +1,271 @@
+Subject: [PATCH] r600: support native fence FDs via dma-buf sync file export
+
+The radeon kernel driver has no sync_file support of its own, so r600 never
+exposed PIPE_CAP native_fence_fd and EGL_ANDROID_native_fence_sync was missing.
+
+Chromium (and every Electron app) relies on native fences on Linux: creating
+the per-frame EGL native fence is what flushes the frame's GL commands before
+the buffer is handed to the Wayland compositor. Without the extension its GPU
+process never flushes per frame; commands only reach the kernel when the
+16k-dword IB fills up, roughly every third frame. Until then the compositor
+samples the buffer's previous contents, which shows up as stale regions,
+content jumping back to an older frame and constant flicker on R600-NI GPUs
+(see #11124 and #16188).
+
+Every buffer the radeon kernel driver fences is backed by a dma_resv, so the
+generic DMA_BUF_IOCTL_EXPORT_SYNC_FILE ioctl (Linux 6.0+) can turn the fence
+BO of a submitted CS into a sync_file:
+
+- winsys/radeon: implement fence_export_sync_file by waiting for the CS to
+  reach the kernel, exporting the fence BO as a dma-buf and exporting its
+  fences as a sync_file. A NULL fence yields an already signalled sync_file.
+- r600: implement fence_get_fd (gfx + sdma fences merged), create_fence_fd
+  for imported sync_files, and wait for imported fences in fence_finish.
+- r600: fence_server_sync waits for imported sync_files on the CPU, since
+  radeon cannot take fence dependencies from the kernel.
+- r600: only advertise native_fence_fd when the export ioctl works, so older
+  kernels keep the previous behaviour.
+
+Tested on an RV710 (Mobility Radeon HD 4330/4550), Linux 7.2, Hyprland,
+Chrome 158 on Wayland: a frame-counter page read back from the scanout buffer
+went from ~165 out-of-order frames per 8 s to 0, and frame rate rose from
+~45 to ~58 fps. No fd growth in the GPU process over time.
+Generated-by: Claude Code (Claude Opus 5.5)
+---
+
+Ported to Mesa 26.1.8; refreshed context around r600 caps.
+
+--- a/src/gallium/drivers/r600/r600_pipe_common.c
++++ b/src/gallium/drivers/r600/r600_pipe_common.c
+@@ -14,6 +14,8 @@
+ #include "util/u_upload_mgr.h"
+ #include "util/os_time.h"
+ #include "util/hex.h"
++#include "util/libsync.h"
++#include "util/os_file.h"
+ #include "radeon_video.h"
+ #include "git_sha1.h"
+ 
+@@ -31,6 +33,9 @@
+ 		struct r600_common_context *ctx;
+ 		unsigned ib_index;
+ 	} gfx_unflushed;
++
++	/* Imported sync_file (create_fence_fd); -1 if none. */
++	int sync_fd;
+ };
+ 
+ /*
+@@ -313,10 +318,69 @@
+ 				   struct pipe_fence_handle *fence,
+ 				   uint64_t value)
+ {
+-	/* radeon synchronizes all rings by default and will not implement
+-	 * fence imports.
++	struct r600_multi_fence *rfence = (struct r600_multi_fence *)fence;
++
++	/* radeon synchronizes all rings by default. Imported sync_files cannot
++	 * be handed to the kernel, so wait for them on the CPU.
+ 	 */
+ 	assert(!value);
++	if (rfence && rfence->sync_fd >= 0)
++		sync_wait(rfence->sync_fd, -1);
++}
++
++static void r600_create_fence_fd(struct pipe_context *ctx,
++				 struct pipe_fence_handle **pfence,
++				 int fd, enum pipe_fd_type type)
++{
++	struct r600_multi_fence *rfence;
++
++	*pfence = NULL;
++	if (type != PIPE_FD_TYPE_NATIVE_SYNC)
++		return;
++
++	rfence = CALLOC_STRUCT(r600_multi_fence);
++	if (!rfence)
++		return;
++	rfence->reference.count = 1;
++	rfence->sync_fd = os_dupfd_cloexec(fd);
++	if (rfence->sync_fd < 0) {
++		FREE(rfence);
++		return;
++	}
++	*pfence = (struct pipe_fence_handle *)rfence;
++}
++
++static int r600_fence_get_fd(struct pipe_screen *screen,
++			     struct pipe_fence_handle *fence)
++{
++	struct radeon_winsys *ws = ((struct r600_common_screen*)screen)->ws;
++	struct r600_multi_fence *rfence = (struct r600_multi_fence *)fence;
++	int gfx_fd, sdma_fd;
++
++	if (!ws->fence_export_sync_file)
++		return -1;
++	if (rfence->sync_fd >= 0)
++		return os_dupfd_cloexec(rfence->sync_fd);
++	/* Deferred fences must be flushed by their own context first. */
++	if (rfence->gfx_unflushed.ctx)
++		return -1;
++
++	gfx_fd = ws->fence_export_sync_file(ws, rfence->gfx);
++	if (gfx_fd < 0 || !rfence->sdma)
++		return gfx_fd;
++
++	sdma_fd = ws->fence_export_sync_file(ws, rfence->sdma);
++	if (sdma_fd < 0) {
++		close(gfx_fd);
++		return -1;
++	}
++	if (sync_accumulate("r600", &gfx_fd, sdma_fd)) {
++		close(gfx_fd);
++		close(sdma_fd);
++		return -1;
++	}
++	close(sdma_fd);
++	return gfx_fd;
+ }
+ 
+ static void r600_flush_from_st(struct pipe_context *ctx,
+@@ -368,6 +432,7 @@
+ 		}
+ 
+ 		multi_fence->reference.count = 1;
++		multi_fence->sync_fd = -1;
+ 		/* If both fences are NULL, fence_finish will always return true. */
+ 		multi_fence->gfx = gfx_fence;
+ 		multi_fence->sdma = sdma_fence;
+@@ -589,6 +654,7 @@
+ 	rctx->b.flush = r600_flush_from_st;
+ 	rctx->b.set_debug_callback = r600_set_debug_callback;
+ 	rctx->b.fence_server_sync = r600_fence_server_sync;
++	rctx->b.create_fence_fd = r600_create_fence_fd;
+ 	rctx->dma_clear_buffer = r600_dma_clear_buffer_fallback;
+ 
+ 	/* evergreen_compute.c has a special codepath for global buffers.
+@@ -803,6 +869,8 @@
+ 	if (pipe_reference(&(*rdst)->reference, &rsrc->reference)) {
+ 		ws->fence_reference(ws, &(*rdst)->gfx, NULL);
+ 		ws->fence_reference(ws, &(*rdst)->sdma, NULL);
++		if ((*rdst)->sync_fd >= 0)
++			close((*rdst)->sync_fd);
+ 		FREE(*rdst);
+ 	}
+         *rdst = rsrc;
+@@ -820,6 +888,12 @@
+ 
+ 	ctx = threaded_context_unwrap_sync(ctx);
+ 	rctx = ctx ? (struct r600_common_context*)ctx : NULL;
++
++	if (rfence->sync_fd >= 0) {
++		int ms = timeout == OS_TIMEOUT_INFINITE ? -1 :
++			 (int)MIN2(DIV_ROUND_UP(timeout, 1000000), INT32_MAX);
++		return sync_wait(rfence->sync_fd, ms) == 0;
++	}
+ 
+ 	if (rfence->sdma) {
+ 		if (!rws->fence_wait(rws, rfence->sdma, timeout))
+@@ -998,6 +1072,7 @@
+ 	rscreen->b.get_timestamp = r600_get_timestamp;
+ 	rscreen->b.fence_finish = r600_fence_finish;
+ 	rscreen->b.fence_reference = r600_fence_reference;
++	rscreen->b.fence_get_fd = r600_fence_get_fd;
+ 	rscreen->b.resource_destroy = r600_resource_destroy;
+ 	rscreen->b.resource_from_user_memory = r600_buffer_from_user_memory;
+ 	rscreen->b.query_memory_info = r600_query_memory_info;
+--- a/src/gallium/drivers/r600/r600_pipe.c
++++ b/src/gallium/drivers/r600/r600_pipe.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "r600_pipe.h"
++#include <unistd.h>
+ #include "r600_public.h"
+ #include "r600_isa.h"
+ #include "r600_sfn.h"
+@@ -446,6 +447,17 @@
+ 	caps->surface_reinterpret_blocks = true;
+ 	caps->compressed_surface_reinterpret_blocks_layered = true;
+ 	caps->query_memory_info = true;
++
++	/* Native fence FDs are built on DMA_BUF_IOCTL_EXPORT_SYNC_FILE (Linux 6.0+).
++	 * Probe it once so older kernels keep the previous behaviour.
++	 */
++	if (rscreen->b.ws->fence_export_sync_file) {
++		int fd = rscreen->b.ws->fence_export_sync_file(rscreen->b.ws, NULL);
++		if (fd >= 0) {
++			close(fd);
++			caps->native_fence_fd = true;
++		}
++	}
+ 	caps->query_so_overflow = family >= CHIP_CEDAR;
+ 	caps->framebuffer_no_attachment = true;
+ 	caps->legacy_math_rules = true;
+--- a/src/gallium/winsys/radeon/drm/radeon_drm_cs.c
++++ b/src/gallium/winsys/radeon/drm/radeon_drm_cs.c
+@@ -42,6 +42,12 @@
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <xf86drm.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include "drm-uapi/dma-buf.h"
++#include "util/u_atomic.h"
++#include "util/os_time.h"
+ 
+ 
+ #define RELOC_DWORDS (sizeof(struct drm_radeon_cs_reloc) / sizeof(uint32_t))
+@@ -776,6 +782,44 @@
+ }
+ 
+ /* FENCES */
++
++/* The radeon kernel driver has no sync_file support of its own, but every
++ * buffer it fences is a dma-buf reservation object, so the generic
++ * DMA_BUF_IOCTL_EXPORT_SYNC_FILE ioctl can turn the fence BO of a submitted
++ * CS into a sync_file.
++ */
++static int radeon_fence_export_sync_file(struct radeon_winsys *rws,
++                                         struct pipe_fence_handle *fence)
++{
++   struct radeon_drm_winsys *ws = (struct radeon_drm_winsys *)rws;
++   struct pb_buffer_lean *tmp = NULL;
++   struct radeon_bo *bo = (struct radeon_bo *)fence;
++   int dmabuf = -1, ret;
++
++   if (!bo) {
++      tmp = rws->buffer_create(rws, 1, 1, RADEON_DOMAIN_GTT, RADEON_FLAG_NO_SUBALLOC);
++      if (!tmp)
++         return -1;
++      bo = (struct radeon_bo *)tmp;
++   }
++
++   /* Wait until the CS that contains the fence has reached the kernel. */
++   os_wait_until_zero_abs_timeout(&bo->num_active_ioctls, OS_TIMEOUT_INFINITE);
++
++   ret = drmPrimeHandleToFD(ws->fd, bo->handle, DRM_CLOEXEC, &dmabuf);
++   if (tmp)
++      radeon_ws_bo_reference(rws, (struct radeon_bo **)&tmp, NULL);
++   if (ret)
++      return -1;
++
++   struct dma_buf_export_sync_file arg = {
++      .flags = DMA_BUF_SYNC_RW,
++      .fd = -1,
++   };
++   ret = drmIoctl(dmabuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &arg);
++   close(dmabuf);
++   return ret ? -1 : arg.fd;
++}
+ 
+ static struct pipe_fence_handle *radeon_cs_create_fence(struct radeon_cmdbuf *rcs)
+ {
+@@ -868,4 +912,5 @@
+    ws->base.cs_add_fence_dependency = radeon_drm_cs_add_fence_dependency;
+    ws->base.fence_wait = radeon_fence_wait;
+    ws->base.fence_reference = radeon_fence_reference;
+-}
++   ws->base.fence_export_sync_file = radeon_fence_export_sync_file;
++}
